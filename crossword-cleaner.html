@@ -46,11 +46,12 @@ header p { margin: 0; color: var(--muted); max-width: 62ch; }
 .panel h2 { font: 600 0.78rem/1 var(--font-display); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0; display: flex; gap: 8px; align-items: center; }
 .step { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--ink); color: var(--paper); font-size: 0.7rem; letter-spacing: 0; }
 .stage { background: var(--stage); border-radius: 6px; overflow: hidden; display: grid; place-items: center; min-height: 200px; }
-#edit { display: block; max-width: 100%; touch-action: none; cursor: crosshair; }
+#edit { display: block; max-width: 100%; touch-action: none; cursor: crosshair; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
 #result { display: block; max-width: 100%; height: auto; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.25); }
 .result-stage { padding: 12px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 button, .filebtn {
+  position: relative; overflow: hidden; -webkit-appearance: none; appearance: none;
   font: 500 0.9rem/1 var(--font-body); color: var(--ink); background: var(--surface);
   border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; cursor: pointer;
 }
@@ -126,7 +127,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script>
-const VERSION = "1.0";
+const VERSION = "1.1";
 console.log("Crossword Cleaner v" + VERSION);
 document.getElementById("ver").textContent = "v" + VERSION;
 
@@ -147,8 +148,11 @@ let inFrame = true;
 try { inFrame = window.self !== window.top; } catch (e) { inFrame = true; }
 
 /* ---------- loading ---------- */
+function freeCanvas(c) { if (c) { c.width = 0; c.height = 0; } }  // Safari frees canvas memory only when shrunk
 function setSource(canvas, initialCorners) {
+  if (srcCanvas && srcCanvas !== canvas) freeCanvas(srcCanvas);
   srcCanvas = canvas; srcW = canvas.width; srcH = canvas.height;
+  warped = bgArr = null;
   const d = canvas.getContext("2d").getImageData(0, 0, srcW, srcH).data;
   srcGray = new Uint8Array(srcW * srcH);
   for (let i = 0, j = 0; i < srcGray.length; i++, j += 4)
@@ -182,10 +186,11 @@ $("file").addEventListener("change", e => {
 /* ---------- editor ---------- */
 function layoutEditor() {
   const stage = edit.parentElement;
+  const dprCap = Math.min(2, window.devicePixelRatio || 1);
   const maxW = stage.clientWidth || 600;
   const maxH = Math.max(260, window.innerHeight * 0.62);
   viewScale = Math.min(maxW / srcW, maxH / srcH);
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = dprCap;
   edit.style.width = Math.round(srcW * viewScale) + "px";
   edit.style.height = Math.round(srcH * viewScale) + "px";
   edit.width = Math.round(srcW * viewScale * dpr);
@@ -193,7 +198,7 @@ function layoutEditor() {
 }
 function drawEditor() {
   if (!srcCanvas) return;
-  const dpr = window.devicePixelRatio || 1, k = viewScale * dpr;
+  const dpr = edit.width / Math.max(1, parseFloat(edit.style.width)), k = viewScale * dpr;
   ectx.setTransform(1, 0, 0, 1, 0, 0);
   ectx.drawImage(srcCanvas, 0, 0, edit.width, edit.height);
   // dim outside the quad
@@ -238,7 +243,7 @@ function toSrc(e) {
 }
 edit.addEventListener("pointerdown", e => {
   if (!srcCanvas) return;
-  const p = toSrc(e); let best = -1, bd = 36 / viewScale;
+  const p = toSrc(e); let best = -1, bd = 44 / viewScale;
   corners.forEach((c, i) => { const d = Math.hypot(c[0] - p[0], c[1] - p[1]); if (d < bd) { bd = d; best = i; } });
   if (best < 0) return;
   dragIdx = best; edit.setPointerCapture(e.pointerId); e.preventDefault(); drawEditor();
@@ -254,7 +259,7 @@ edit.addEventListener("pointerup", endDrag);
 edit.addEventListener("pointercancel", endDrag);
 $("rotate").addEventListener("click", () => { if (!srcCanvas) return; corners = [corners[3], corners[0], corners[1], corners[2]]; drawEditor(); process(); });
 $("whole").addEventListener("click", () => { if (!srcCanvas) return; corners = insetCorners(0); drawEditor(); process(); });
-let resizeT; window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (srcCanvas) { layoutEditor(); drawEditor(); } }, 150); });
+let resizeT; window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (srcCanvas && dragIdx < 0) { layoutEditor(); drawEditor(); } }, 150); });
 
 /* ---------- geometry ---------- */
 function solveH(from, to) {
@@ -362,7 +367,7 @@ function render() {
   const black = 0.2 + dv * 0.005;          // 0.20 .. 0.70
   const bw = $("bw").checked, mid = (white + black) / 2;
   const span = Math.max(0.02, white - black);
-  result.width = outW; result.height = outH;
+  if (result.width !== outW || result.height !== outH) { result.width = outW; result.height = outH; }
   const img = rctx.createImageData(outW, outH);
   const px = new Uint32Array(img.data.buffer), g = warped, bg = bgArr;
   for (let i = 0; i < px.length; i++) {
@@ -407,6 +412,13 @@ let downloads = null;
 
 async function saveFile(name, blob) {
   if (!inFrame) {
+    const file = new File([blob], name, { type: blob.type });
+    const touch = window.matchMedia && matchMedia("(pointer: coarse)").matches;
+    if (touch && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); statusEl.textContent = "Shared " + name + "."; return; }
+      catch (err) { if (err && err.name === "AbortError") { statusEl.textContent = "Share cancelled."; return; } }
+      // NotAllowedError (Safari timed out the tap) falls through to a normal download
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
@@ -439,8 +451,9 @@ $("savePng").addEventListener("click", async () => {
 if (!inFrame) {
   $("print").hidden = false;
   $("print").addEventListener("click", () => {
-    $("printImg").src = result.toDataURL("image/png");
-    $("printImg").onload = () => window.print();
+    const pi = $("printImg");
+    pi.onload = () => setTimeout(() => window.print(), 50);
+    pi.src = result.toDataURL("image/png");
   });
 } else if (window.claude && window.claude.use) {
   window.claude.use("downloads").then(d => {
