@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trifoil Box Generator</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px system-ui, sans-serif; background: #15171b; color: #e8e8e8;
+         display: flex; height: 100vh; height: 100dvh; }
+  aside { width: 270px; padding: 18px; background: #1f2228; overflow-y: auto; }
+  h1 { font-size: 19px; margin: 0 0 14px; }
+  label { display: block; margin-bottom: 10px; }
+  input, select { display: block; width: 100%; margin-top: 4px; padding: 8px; font: inherit;
+          background: #15171b; color: inherit; border: 1px solid #444; border-radius: 6px; }
+  button { width: 100%; padding: 11px; font: inherit; font-weight: 600; border: 0;
+           border-radius: 6px; background: #f2b92c; color: #15171b; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  #status { min-height: 3.6em; color: #aaa; font-size: 13px; }
+  footer { margin-top: 16px; font-size: 12px; color: #777; }
+  main { flex: 1; min-width: 0; min-height: 0; }
+  canvas { display: block; touch-action: none; }
+  @media (max-width: 640px) {
+    body { flex-direction: column; }
+    aside { width: 100%; order: 2; max-height: 55%; }
+  }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<aside>
+  <h1>Trifoil Box Generator</h1>
+  <label>Inside width (mm)  <input id="w" type="number" value="65"  min="25" max="300" step="1"></label>
+  <label>Inside length (mm) <input id="l" type="number" value="140" min="25" max="300" step="1"></label>
+  <label>Inside height (mm) <input id="h" type="number" value="120" min="25" max="300" step="1"></label>
+  <label>Top rim
+    <select id="rim">
+      <option value="outer">Outer (keeps the full opening)</option>
+      <option value="inner">Inner (smaller outside)</option>
+    </select>
+  </label>
+  <p id="status">Loading...</p>
+  <button id="download" disabled>Download STL</button>
+  <footer>v<span id="ver"></span> &middot; by Jungle King Technology Services</footer>
+</aside>
+<main id="view"></main>
+
+<script type="module">
+const VERSION = '1.1.0';
+console.log(`Trifoil Box Generator v${VERSION}`);
+document.getElementById('ver').textContent = VERSION;
+
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import Module from 'https://cdn.jsdelivr.net/npm/manifold-3d@4.0.0/manifold.js';
+
+// Fixed design values, mm (same as the v4.0.0 OpenSCAD box)
+const C = {
+  wall: 2, floor: 2.4, cornerR: 5, rimOut: 1.5, rimH: 4,
+  arm: 7, armW: 3, fillet: 1.5, colP: 11.5, rowP: 13.5, frame: 7, side: 6,
+  seg: 48
+};
+
+const $ = id => document.getElementById(id);
+const status = $('status'), button = $('download');
+
+// ---------- geometry ----------
+let Manifold, CrossSection;
+
+function buildBox(innerW, innerL, innerH, rim) {
+  const trash = [];                       // WASM objects must be freed by hand
+  const t = o => (trash.push(o), o);
+
+  const outerW = innerW + 2 * C.wall;
+  const outerL = innerL + 2 * C.wall;
+  const outerH = innerH + C.floor;
+
+  const rrect = (w, l, r) =>
+    t(t(CrossSection.square([w - 2 * r, l - 2 * r], true)).offset(r, 'Round', 2, C.seg));
+
+  // thin slice of the rounded outline, grown by g, at height z
+  const slice = (z, g) =>
+    t(t(rrect(outerW + 2 * g, outerL + 2 * g, C.cornerR + g).extrude(0.01)).translate([0, 0, z]));
+
+  const hull = parts => t(Manifold.hull(parts));
+
+  const inner = rim === 'inner';
+
+  const shell = [
+    hull([slice(0, -0.6), slice(0.6, 0)]),                 // bottom chamfer
+    hull([slice(0.6, 0), slice(outerH - 0.01, 0)])         // walls
+  ];
+  if (!inner)
+    shell.push(hull([slice(outerH - C.rimH - C.rimOut, 0), // rim, 45 deg underside
+                     slice(outerH - C.rimH, C.rimOut),
+                     slice(outerH - 0.8, C.rimOut),
+                     slice(outerH - 0.01, C.rimOut - 0.6)]));
+  const body = t(Manifold.union(shell));
+
+  let cavity;
+  if (!inner) {
+    cavity = t(t(rrect(innerW, innerL, C.cornerR - C.wall).extrude(innerH + 1))
+      .translate([0, 0, C.floor]));
+  } else {
+    // the cavity narrows near the top, leaving a rim that sticks inwards
+    const hole = (z, into) => slice(z, -C.wall - into);
+    const under = outerH - C.rimH - C.rimOut;
+    cavity = t(Manifold.union([
+      hull([hole(C.floor, 0), hole(under, 0)]),
+      hull([hole(under, 0), hole(outerH - C.rimH, C.rimOut)]),   // 45 deg underside
+      hull([hole(outerH - C.rimH, C.rimOut), hole(outerH - 0.8, C.rimOut)]),
+      hull([hole(outerH - 0.8, C.rimOut), hole(outerH, C.rimOut - 0.6)]),
+      hull([hole(outerH, C.rimOut - 0.6), hole(outerH + 1, C.rimOut - 0.6)])
+    ]));
+  }
+
+  // one three-armed hole with rounded inside corners
+  const dot = (x, y) => t(t(CrossSection.circle(C.armW / 2, C.seg)).translate([x, y]));
+  const arms = [90, 210, 330].map(a => {
+    const r = a * Math.PI / 180;
+    return t(CrossSection.hull([dot(0, 0), dot(C.arm * Math.cos(r), C.arm * Math.sin(r))]));
+  });
+  const trifoil = t(t(t(CrossSection.union(arms))
+    .offset(C.fillet, 'Round', 2, C.seg))
+    .offset(-C.fillet, 'Round', 2, C.seg));
+
+  // whole holes only, alternate columns dropped half a row
+  let holeCount = 0;
+  function pattern(span, h) {
+    const halfW = C.arm * Math.cos(Math.PI / 6) + C.armW / 2;
+    const up = C.arm + C.armW / 2;
+    const down = C.arm * 0.5 + C.armW / 2;
+    const nx = Math.floor((span - 2 * halfW) / C.colP) + 1;
+    if (nx < 1) return null;
+    const drop = nx > 1 ? C.rowP / 2 : 0;
+    const ny = Math.floor((h - up - down - drop) / C.rowP) + 1;
+    if (ny < 1) return null;
+    const usedH = (ny - 1) * C.rowP + drop + up + down;
+    const holes = [];
+    for (let i = 0; i < nx; i++)
+      for (let j = 0; j < ny; j++)
+        holes.push(t(trifoil.translate([
+          (i - (nx - 1) / 2) * C.colP,
+          (h - usedH) / 2 + down + j * C.rowP + (i % 2) * C.rowP / 2
+        ])));
+    holeCount += holes.length * 2;        // cut goes through two opposite walls
+    return t(CrossSection.union(holes));
+  }
+
+  // cutter that passes through a pair of opposite walls
+  function cutter(section, length, rotation) {
+    const prism = t(section.extrude(length, 0, 0, [1, 1], true));
+    return t(t(prism.rotate(rotation)).translate([0, 0, C.floor + C.frame]));
+  }
+
+  const cuts = [cavity];
+  const longSide = pattern(outerL - 2 * C.side, innerH - 2 * C.frame);
+  const shortEnd = pattern(outerW - 2 * C.side, innerH - 2 * C.frame);
+  if (longSide) cuts.push(cutter(longSide, outerW + 2 * C.rimOut + 2, [90, 0, 90]));
+  if (shortEnd) cuts.push(cutter(shortEnd, outerL + 2 * C.rimOut + 2, [90, 0, 0]));
+
+  const box = t(Manifold.difference([body, ...cuts]));
+  const mesh = box.getMesh();
+
+  // flatten to plain triangle corners: 9 numbers per triangle
+  const tris = new Float32Array(mesh.triVerts.length * 3);
+  mesh.triVerts.forEach((v, i) => {
+    for (let k = 0; k < 3; k++) tris[i * 3 + k] = mesh.vertProperties[v * mesh.numProp + k];
+  });
+
+  trash.forEach(o => o.delete());
+  const grow = inner ? 0 : 2 * C.rimOut;
+  return { tris, holeCount,
+           outside: [outerW + grow, outerL + grow, outerH],
+           opening: inner ? [innerW - 2 * C.rimOut, innerL - 2 * C.rimOut] : [innerW, innerL] };
+}
+
+// ---------- binary STL ----------
+function toSTL(tris) {
+  const count = tris.length / 9;
+  const view = new DataView(new ArrayBuffer(84 + count * 50));
+  view.setUint32(80, count, true);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  let o = 84;
+  for (let i = 0; i < tris.length; i += 9) {
+    a.fromArray(tris, i); b.fromArray(tris, i + 3); c.fromArray(tris, i + 6);
+    const n = b.clone().sub(a).cross(c.clone().sub(a)).normalize();
+    for (const v of [n, a, b, c])
+      for (const x of [v.x, v.y, v.z]) { view.setFloat32(o, x, true); o += 4; }
+    o += 2;
+  }
+  return new Blob([view.buffer], { type: 'model/stl' });
+}
+
+// ---------- 3D preview ----------
+const holder = $('view');
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(35, 1, 1, 5000);
+camera.up.set(0, 0, 1);                                   // Z is up, as in a slicer
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setClearColor(0x15171b);
+holder.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(1, -0.6, 0.8);
+scene.add(sun);
+const model = new THREE.Mesh(new THREE.BufferGeometry(),
+  new THREE.MeshStandardMaterial({ color: 0xf2b92c, flatShading: true }));
+scene.add(model);
+
+const draw = () => renderer.render(scene, camera);
+controls.addEventListener('change', draw);
+new ResizeObserver(() => {
+  const { clientWidth: w, clientHeight: h } = holder;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  draw();
+}).observe(holder);
+
+function show(tris, outside) {
+  model.geometry.dispose();
+  model.geometry = new THREE.BufferGeometry();
+  model.geometry.setAttribute('position', new THREE.BufferAttribute(tris, 3));
+  const size = Math.hypot(...outside);
+  const dist = size * 1.8 / Math.min(1, camera.aspect);
+  controls.target.set(0, 0, outside[2] / 2);
+  camera.position.set(0.75, -0.5, 0.45).normalize().multiplyScalar(dist).add(controls.target);
+  controls.update();
+  draw();
+}
+
+// ---------- UI ----------
+const inputs = ['w', 'l', 'h'].map($);
+let current = null, timer;
+
+try {
+  const saved = JSON.parse(localStorage.getItem('trifoilBox'));
+  if (saved) {
+    inputs.forEach((el, i) => el.value = saved[i]);
+    if (saved[3] === 'inner') $('rim').value = 'inner';
+  }
+} catch { /* storage unavailable */ }
+
+function regenerate() {
+  const dims = inputs.map(el => Number(el.value));
+  if (inputs.some((el, i) => !(dims[i] >= +el.min && dims[i] <= +el.max))) {
+    status.textContent = 'Each size must be between 25 and 300 mm.';
+    return;
+  }
+  try {
+    const start = performance.now();
+    const rim = $('rim').value;
+    const result = buildBox(...dims, rim);
+    current = { ...result, dims, rim };
+    show(result.tris, result.outside);
+    const [x, y, z] = result.outside.map(n => +n.toFixed(1));
+    status.textContent =
+      `Outside: ${x} x ${y} x ${z} mm. ` +
+      `Opening: ${result.opening.join(' x ')} mm. ` +
+      (result.holeCount ? `${result.holeCount} holes. ` : 'Too small for holes. ') +
+      `Built in ${((performance.now() - start) / 1000).toFixed(1)} s.`;
+    button.disabled = false;
+    try { localStorage.setItem('trifoilBox', JSON.stringify([...dims, rim])); } catch {}
+  } catch (e) {
+    console.error(e);
+    status.textContent = 'Could not build the box: ' + e.message;
+  }
+}
+
+[...inputs, $('rim')].forEach(el => el.addEventListener('input', () => {
+  button.disabled = true;                 // never download a stale size
+  current = null;
+  status.textContent = 'Updating...';
+  clearTimeout(timer);
+  timer = setTimeout(regenerate, 500);
+}));
+
+button.addEventListener('click', () => {
+  if (!current) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(toSTL(current.tris));
+  a.download = `trifoil_box_${current.dims.join('x')}_${current.rim}-rim.stl`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+try {
+  const wasm = await Module();
+  wasm.setup();
+  ({ Manifold, CrossSection } = wasm);
+  regenerate();
+} catch (e) {
+  console.error(e);
+  status.textContent = 'Could not load the geometry engine: ' + e.message;
+}
+</script>
+</body>
+</html>
