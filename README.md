@@ -29,3 +29,6 @@ Quick Start Guide for What O'Clock
 ## [Crossword Cleaner](https://TheHippo999.github.io/WebTools/crossword-cleaner.html)
 
 Turns a phone photo of a newspaper crossword into a clean, printable page. Load a photo, drag the four corners onto the edges of the puzzle (a magnifier helps you place them), and it straightens the page and whitens the grey paper so it prints like a fresh crossword. Sliders adjust background whitening and ink darkness, with an optional pure black-and-white mode. Save as an A4 PDF or PNG, or print directly. Everything runs in the browser; photos are never uploaded.
+
+## [Trifoil Box Generator](https://TheHippo999.github.io/WebTools/Trifoil_Box_Gen.html)
+Generates box models with trifoil sides for 3d printing
