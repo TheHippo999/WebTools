@@ -13,6 +13,8 @@
   label { display: block; margin-bottom: 10px; }
   input, select { display: block; width: 100%; margin-top: 4px; padding: 8px; font: inherit;
           background: #15171b; color: inherit; border: 1px solid #444; border-radius: 6px; }
+  .check { display: flex; align-items: center; gap: 8px; }
+  .check input { width: auto; margin: 0; }
   button { width: 100%; padding: 11px; font: inherit; font-weight: 600; border: 0;
            border-radius: 6px; background: #f2b92c; color: #15171b; cursor: pointer; }
   button:disabled { opacity: .4; cursor: default; }
@@ -44,6 +46,14 @@
       <option value="inner">Inner (smaller outside)</option>
     </select>
   </label>
+  <label>Handles
+    <select id="handles">
+      <option value="off">Off</option>
+      <option value="ends">Ends (short walls)</option>
+      <option value="sides">Sides (long walls)</option>
+    </select>
+  </label>
+  <label class="check"><input id="stack" type="checkbox"> Stackable</label>
   <p id="status">Loading...</p>
   <button id="download" disabled>Download STL</button>
   <footer>v<span id="ver"></span> &middot; by Jungle King Technology Services</footer>
@@ -51,7 +61,7 @@
 <main id="view"></main>
 
 <script type="module">
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 console.log(`Trifoil Box Generator v${VERSION}`);
 document.getElementById('ver').textContent = VERSION;
 
@@ -63,7 +73,12 @@ import Module from 'https://cdn.jsdelivr.net/npm/manifold-3d@4.0.0/manifold.js';
 const C = {
   wall: 2, floor: 2.4, cornerR: 5, rimOut: 1.5, rimH: 4,
   arm: 7, armW: 3, fillet: 1.5, colP: 11.5, rowP: 13.5, frame: 7, side: 6,
-  seg: 48
+  seg: 48,
+  // handles
+  handleW: 70, handleMinW: 36, handleH: 24, handleDrop: 12, handleBevel: 12,
+  // stacking tabs, measured from the Stackable Storage Basket
+  stackR: 10, postR: 5, tabArc: 7.5, tabHalfAngle: 25.53,
+  tabW: 2.3, tabH: 2, slotW: 2.6, slotH: 2.45
 };
 
 const $ = id => document.getElementById(id);
@@ -72,20 +87,22 @@ const status = $('status'), button = $('download');
 // ---------- geometry ----------
 let Manifold, CrossSection;
 
-function buildBox(innerW, innerL, innerH, rim) {
+function buildBox(innerW, innerL, innerH, { rim, handles, stack }) {
   const trash = [];                       // WASM objects must be freed by hand
   const t = o => (trash.push(o), o);
 
   const outerW = innerW + 2 * C.wall;
   const outerL = innerL + 2 * C.wall;
   const outerH = innerH + C.floor;
+  const cornerR = stack ? C.stackR : C.cornerR;
+  const notes = [];
 
   const rrect = (w, l, r) =>
     t(t(CrossSection.square([w - 2 * r, l - 2 * r], true)).offset(r, 'Round', 2, C.seg));
 
   // thin slice of the rounded outline, grown by g, at height z
   const slice = (z, g) =>
-    t(t(rrect(outerW + 2 * g, outerL + 2 * g, C.cornerR + g).extrude(0.01)).translate([0, 0, z]));
+    t(t(rrect(outerW + 2 * g, outerL + 2 * g, cornerR + g).extrude(0.01)).translate([0, 0, z]));
 
   const hull = parts => t(Manifold.hull(parts));
 
@@ -104,7 +121,7 @@ function buildBox(innerW, innerL, innerH, rim) {
 
   let cavity;
   if (!inner) {
-    cavity = t(t(rrect(innerW, innerL, C.cornerR - C.wall).extrude(innerH + 1))
+    cavity = t(t(rrect(innerW, innerL, cornerR - C.wall).extrude(innerH + 1))
       .translate([0, 0, C.floor]));
   } else {
     // the cavity narrows near the top, leaving a rim that sticks inwards
@@ -119,6 +136,66 @@ function buildBox(innerW, innerL, innerH, rim) {
     ]));
   }
 
+  // ---------- stacking ----------
+  const corners = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
+  const cx = outerW / 2 - C.stackR, cy = outerL / 2 - C.stackR;
+
+  if (stack) {
+    // a solid post in each inside corner to carry the tab and slot
+    const keepOut = corners.map(([sx, sy]) => {
+      const square = t(t(CrossSection.square([C.stackR, C.stackR], true))
+        .translate([sx * (cx + C.stackR / 2), sy * (cy + C.stackR / 2)]));
+      const disc = t(t(CrossSection.circle(C.postR, C.seg)).translate([sx * cx, sy * cy]));
+      return t(square.subtract(disc));
+    });
+    let plan = t(rrect(innerW, innerL, 1).subtract(t(CrossSection.union(keepOut))));
+    for (const d of [-1.2, 1.2, 1.2, -1.2]) plan = t(plan.offset(d, 'Round', 2, C.seg));
+    const prism = t(t(plan.extrude(innerH + 2)).translate([0, 0, C.floor]));
+    cavity = t(cavity.intersect(prism));
+  }
+
+  // curved tab or slot following one corner; layers are [z, width]
+  function curve([sx, sy], layers) {
+    const steps = 16, parts = [];
+    const point = i => {
+      const a = (45 - C.tabHalfAngle + 2 * C.tabHalfAngle * i / steps) * Math.PI / 180;
+      return [sx * (cx + C.tabArc * Math.cos(a)), sy * (cy + C.tabArc * Math.sin(a))];
+    };
+    const disc = ([x, y], z, w) =>
+      t(t(CrossSection.circle(w / 2, 32).extrude(0.01)).translate([x, y, z]));
+    for (let i = 0; i < steps; i++)
+      parts.push(hull(layers.flatMap(([z, w]) => [disc(point(i), z, w), disc(point(i + 1), z, w)])));
+    return t(Manifold.union(parts));
+  }
+
+  const tabs = stack ? corners.map(c => curve(c, [
+    [outerH - 0.2, C.tabW], [outerH + C.tabH - 0.5, C.tabW], [outerH + C.tabH - 0.01, C.tabW - 1]
+  ])) : [];
+  const slots = stack ? corners.map(c => curve(c, [[-1, C.slotW], [C.slotH - 0.01, C.slotW]])) : [];
+
+  // ---------- handles ----------
+  // which pair of walls: along X (outerW wide) or along Y (outerL wide)
+  let handleOn = null, handleW = 0;
+  if (handles !== 'off') {
+    const xIsShort = outerW <= outerL;
+    handleOn = (handles === 'ends') === xIsShort ? 'x' : 'y';
+    handleW = Math.min(C.handleW, (handleOn === 'x' ? outerW : outerL) - 2 * cornerR - 8);
+    if (handleW < C.handleMinW) { notes.push('No room for handles: walls too narrow.'); handleOn = null; }
+    else if (innerH < C.handleDrop + C.handleH + C.frame - C.floor) {
+      notes.push('No room for handles: box too short.'); handleOn = null;
+    }
+  }
+  const handleZ = outerH - C.handleDrop - C.handleH;      // bottom of the opening
+
+  // 45 degree top corners, so the flat bridge is short and needs no support
+  function handleShape() {
+    const w = handleW / 2, h = C.handleH, b = Math.min(C.handleBevel, handleW / 4), r = 4;
+    return t(new CrossSection([[
+      [-w + r, 0], [w - r, 0], [w, r], [w, h - b],
+      [w - b, h], [-w + b, h], [-w, h - b], [-w, r]
+    ]]));
+  }
+
   // one three-armed hole with rounded inside corners
   const dot = (x, y) => t(t(CrossSection.circle(C.armW / 2, C.seg)).translate([x, y]));
   const arms = [90, 210, 330].map(a => {
@@ -131,7 +208,7 @@ function buildBox(innerW, innerL, innerH, rim) {
 
   // whole holes only, alternate columns dropped half a row
   let holeCount = 0;
-  function pattern(span, h) {
+  function pattern(span, h, hasHandle) {
     const halfW = C.arm * Math.cos(Math.PI / 6) + C.armW / 2;
     const up = C.arm + C.armW / 2;
     const down = C.arm * 0.5 + C.armW / 2;
@@ -143,11 +220,16 @@ function buildBox(innerW, innerL, innerH, rim) {
     const usedH = (ny - 1) * C.rowP + drop + up + down;
     const holes = [];
     for (let i = 0; i < nx; i++)
-      for (let j = 0; j < ny; j++)
-        holes.push(t(trifoil.translate([
-          (i - (nx - 1) / 2) * C.colP,
-          (h - usedH) / 2 + down + j * C.rowP + (i % 2) * C.rowP / 2
-        ])));
+      for (let j = 0; j < ny; j++) {
+        const x = (i - (nx - 1) / 2) * C.colP;
+        const y = (h - usedH) / 2 + down + j * C.rowP + (i % 2) * C.rowP / 2;
+        // leave a solid border around a handle
+        const z = C.floor + C.frame + y;
+        if (hasHandle && Math.abs(x) - halfW < handleW / 2 + 4 &&
+            z + up > handleZ - 4 && z - down < handleZ + C.handleH + 4) continue;
+        holes.push(t(trifoil.translate([x, y])));
+      }
+    if (!holes.length) return null;
     holeCount += holes.length * 2;        // cut goes through two opposite walls
     return t(CrossSection.union(holes));
   }
@@ -158,13 +240,22 @@ function buildBox(innerW, innerL, innerH, rim) {
     return t(t(prism.rotate(rotation)).translate([0, 0, C.floor + C.frame]));
   }
 
-  const cuts = [cavity];
-  const longSide = pattern(outerL - 2 * C.side, innerH - 2 * C.frame);
-  const shortEnd = pattern(outerW - 2 * C.side, innerH - 2 * C.frame);
+  const cuts = [cavity, ...slots];
+  const side = stack ? C.stackR + 1 : C.side;             // keep holes out of the posts
+  const longSide = pattern(outerL - 2 * side, innerH - 2 * C.frame, handleOn === 'y');
+  const shortEnd = pattern(outerW - 2 * side, innerH - 2 * C.frame, handleOn === 'x');
   if (longSide) cuts.push(cutter(longSide, outerW + 2 * C.rimOut + 2, [90, 0, 90]));
   if (shortEnd) cuts.push(cutter(shortEnd, outerL + 2 * C.rimOut + 2, [90, 0, 0]));
 
-  const box = t(Manifold.difference([body, ...cuts]));
+  if (handleOn) {
+    const along = handleOn === 'y' ? outerW : outerL;
+    const prism = t(handleShape().extrude(along + 2 * C.rimOut + 2, 0, 0, [1, 1], true));
+    const turned = t(prism.rotate(handleOn === 'y' ? [90, 0, 90] : [90, 0, 0]));
+    cuts.push(t(turned.translate([0, 0, handleZ])));
+  }
+
+  let box = t(Manifold.difference([body, ...cuts]));
+  if (tabs.length) box = t(Manifold.union([box, ...tabs]));
   const mesh = box.getMesh();
 
   // flatten to plain triangle corners: 9 numbers per triangle
@@ -175,8 +266,8 @@ function buildBox(innerW, innerL, innerH, rim) {
 
   trash.forEach(o => o.delete());
   const grow = inner ? 0 : 2 * C.rimOut;
-  return { tris, holeCount,
-           outside: [outerW + grow, outerL + grow, outerH],
+  return { tris, holeCount, notes,
+           outside: [outerW + grow, outerL + grow, outerH + (stack ? C.tabH : 0)],
            opening: inner ? [innerW - 2 * C.rimOut, innerL - 2 * C.rimOut] : [innerW, innerL] };
 }
 
@@ -246,6 +337,8 @@ try {
   if (saved) {
     inputs.forEach((el, i) => el.value = saved[i]);
     if (saved[3] === 'inner') $('rim').value = 'inner';
+    if (['ends', 'sides'].includes(saved[4])) $('handles').value = saved[4];
+    $('stack').checked = saved[5] === true;
   }
 } catch { /* storage unavailable */ }
 
@@ -258,24 +351,29 @@ function regenerate() {
   try {
     const start = performance.now();
     const rim = $('rim').value;
-    const result = buildBox(...dims, rim);
-    current = { ...result, dims, rim };
+    const handles = $('handles').value, stack = $('stack').checked;
+    const result = buildBox(...dims, { rim, handles, stack });
+    const tag = `${rim}-rim` + (handles !== 'off' && !result.notes.length ? `_${handles}-handles` : '') +
+      (stack ? '_stackable' : '');
+    current = { ...result, dims, tag };
     show(result.tris, result.outside);
     const [x, y, z] = result.outside.map(n => +n.toFixed(1));
     status.textContent =
       `Outside: ${x} x ${y} x ${z} mm. ` +
       `Opening: ${result.opening.join(' x ')} mm. ` +
-      (result.holeCount ? `${result.holeCount} holes. ` : 'Too small for holes. ') +
+      (result.holeCount ? `${result.holeCount} holes. ` : 'No room for holes. ') +
+      result.notes.map(n => n + ' ').join('') +
+      (stack ? 'Stackable: corner posts take about 6 mm out of each inside corner. ' : '') +
       `Built in ${((performance.now() - start) / 1000).toFixed(1)} s.`;
     button.disabled = false;
-    try { localStorage.setItem('trifoilBox', JSON.stringify([...dims, rim])); } catch {}
+    try { localStorage.setItem('trifoilBox', JSON.stringify([...dims, rim, handles, stack])); } catch {}
   } catch (e) {
     console.error(e);
     status.textContent = 'Could not build the box: ' + e.message;
   }
 }
 
-[...inputs, $('rim')].forEach(el => el.addEventListener('input', () => {
+[...inputs, $('rim'), $('handles'), $('stack')].forEach(el => el.addEventListener('input', () => {
   button.disabled = true;                 // never download a stale size
   current = null;
   status.textContent = 'Updating...';
@@ -287,7 +385,7 @@ button.addEventListener('click', () => {
   if (!current) return;
   const a = document.createElement('a');
   a.href = URL.createObjectURL(toSTL(current.tris));
-  a.download = `trifoil_box_${current.dims.join('x')}_${current.rim}-rim.stl`;
+  a.download = `trifoil_box_${current.dims.join('x')}_${current.tag}.stl`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 });
